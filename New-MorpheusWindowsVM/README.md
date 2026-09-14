@@ -46,13 +46,14 @@ This provisions a VM named `AAA-NNNNN` (5 random digits) using all default setti
 | `NetworkName` | | `OVS dc-demo-dhcp - 25` | Network name to attach the VM NIC to. |
 | `IpPoolName` | | `` | Explicit IP pool name override. If set, the NIC uses this pool instead of auto-detecting. Mutually exclusive with `-ForceDhcp`. |
 | `ForceDhcp` | | `$false` | Explicit override: always use DHCP for the NIC even if the network has pool(s) configured. Mutually exclusive with `-IpPoolName`. |
+| `MacAddress` | | `` | Optional static MAC address for the primary NIC, format `XX:XX:XX:XX:XX:XX`. Omitted from the request if not specified. |
 | `DomainName` | | `int.hpedemo.se` | DNS domain for the VM hostname. |
 | `EnableUEFI` | | `$true` | `$true` = UEFI firmware, `$false` = Legacy BIOS. |
 | `DiskSizeGB` | | `80` | Root disk size in GB. Must be ≥ the image minimum (~65 GB for the default image). |
 | `DatastoreId` | | `4` | Root volume datastore ID. If this ID doesn't exist on the target server, the script prompts you to pick one from a list of available datastores. |
 | `DatastoreName` | | `` | Optional name filter applied to the interactive datastore selection list. Leave empty to show all available datastores. |
 | `StorageTypeId` | | `1` | Morpheus storage type ID for the root volume. |
-| `LogPath` | | `C:\Windows\Logs\MorpheusProvision` | Directory for the log file. |
+| `LogPath` | | `$env:TEMP\MorpheusProvision` | Directory for the log file. Defaults to the current user's temp folder, which most users can write to without elevation. |
 
 ---
 
@@ -204,7 +205,8 @@ tab) with three sections:
    depend on the Morpheus version)
 3. **Deployment Settings** — the actual settings used for this VM (cloud,
    group, instance type, layout, plan, network, domain, firmware, disk size,
-   datastore name, resource pool ID if used)
+   datastore name, resource pool ID if used, static MAC address if
+   `-MacAddress` was specified)
 
 The page is created if none exists for the instance, or updated in place if
 run again against the same instance ID. This step is **best-effort**: if the

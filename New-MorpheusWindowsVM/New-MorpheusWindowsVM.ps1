@@ -46,6 +46,8 @@
 #                          instead of auto-detecting (mutually exclusive with -ForceDhcp)
 #   ForceDhcp            - Explicit override: always use DHCP even if the network has pool(s)
 #                          configured (mutually exclusive with -IpPoolName)
+#   MacAddress           - Optional static MAC address to assign to the primary NIC
+#                          (format XX:XX:XX:XX:XX:XX). Omitted from the request if not specified.
 #   DomainName           - DNS domain for the VM hostname (default: 'int.hpedemo.se')
 #   EnableUEFI           - Boot firmware: $true = UEFI, $false = BIOS (default: $true)
 #   DiskSizeGB           - Root disk size in GB (default: 60)
@@ -53,7 +55,8 @@
 #                          exist on the target server, the user is prompted to pick one from a list.
 #   DatastoreName        - Optional datastore name filter applied to the interactive selection list (leave empty to show all)
 #   StorageTypeId        - Morpheus storage type ID for the root volume (default: 1)
-#   LogPath              - Directory for the provisioning log file
+#   LogPath              - Directory for the provisioning log file (default: '$env:TEMP\MorpheusProvision',
+#                          writable by most users without elevation)
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -81,13 +84,20 @@ param(
     [string]$NetworkName         = 'OVS dc-demo-dhcp - 25',
     [string]$IpPoolName          = '',
     [switch]$ForceDhcp,
+    [ValidateScript({
+        if ($_ -and $_ -notmatch '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$') {
+            throw "MacAddress must be in the form XX:XX:XX:XX:XX:XX. Got: '$_'"
+        }
+        return $true
+    })]
+    [string]$MacAddress          = '',
     [string]$DomainName          = 'int.hpedemo.se',
     [bool]$EnableUEFI            = $true,
     [int]$DiskSizeGB             = 80,
     [int]$DatastoreId            = 4,
     [string]$DatastoreName       = '',
     [int]$StorageTypeId          = 1,
-    [string]$LogPath             = 'C:\Windows\Logs\MorpheusProvision'
+    [string]$LogPath             = (Join-Path $env:TEMP 'MorpheusProvision')
 )
 
 Set-StrictMode -Version Latest
@@ -696,6 +706,10 @@ $networkResolved = Resolve-NetworkId -CloudId $cloudId -ProvisionTypeId $provisi
 $networkId       = $networkResolved.NetworkId
 $ipAssignment    = Resolve-NetworkIpAssignment -Network $networkResolved.Network
 
+if ($MacAddress) {
+    Write-Log "Static MAC address requested: $MacAddress"
+}
+
 # Generate unique VM name: prefix + exactly 5 random digits
 $suffix       = '{0:D5}' -f (Get-Random -Minimum 0 -Maximum 99999)
 $instanceName = "$InstanceNamePrefix$suffix"
@@ -739,6 +753,8 @@ $provisionBody = @{
             } else {
                 @{ ipMode = 'dhcp' }
             }
+        ) + $(
+            if ($MacAddress) { @{ macAddress = $MacAddress } } else { @{} }
         )
     )
     volumes           = @(
@@ -783,6 +799,7 @@ if ($PSCmdlet.ShouldProcess($instanceName, 'Provision Morpheus VM')) {
         'Datastore'      = "$($datastore.Name) (id=$($datastore.Id))"
     }
     if ($null -ne $resourcePoolId) { $deploymentSettings['Resource Pool ID'] = $resourcePoolId }
+    if ($MacAddress) { $deploymentSettings['MAC Address'] = "$MacAddress (static)" }
 
     Set-InstanceWikiPage -InstanceId ([int]$instance.id) -InstanceName $instance.name `
         -Image $image -DeploymentSettings $deploymentSettings

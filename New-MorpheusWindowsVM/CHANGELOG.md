@@ -9,6 +9,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [1.9.2] — 2026-09-14
+
+### Added
+
+- Instance Wiki page's "Deployment Settings" section now includes the static MAC address when `-MacAddress` is specified.
+
+---
+
+## [1.9.1] — 2026-09-14
+
+### Changed
+
+- Default `-LogPath` changed from `C:\Windows\Logs\MorpheusProvision` to `$env:TEMP\MorpheusProvision`, since most non-admin users cannot write under `C:\Windows\Logs` without elevation.
+
+---
+
+## [1.9.0] — 2026-09-14
+
+### Added
+
+- New optional `-MacAddress` parameter to assign a static MAC address (format `XX:XX:XX:XX:XX:XX`) to the primary NIC. When omitted, the field is left out of the request entirely and Morpheus auto-assigns a MAC as before.
+
+---
+
 ## [1.8.2] — 2026-07-24
 
 ### Fixed
