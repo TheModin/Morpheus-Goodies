@@ -59,3 +59,13 @@ check. Controller and firmware detection is best effort. Firmware is extracted
 only for SmartPQI from the current boot's kernel journal, which may be large.
 An unavailable value can appear as `Unknown` or `N/A`; investigate command
 errors and verify findings on the host before taking action.
+
+## For contributors
+
+Run the regression tests from this directory:
+
+```powershell
+.\Test-HVMScsiScanHealth.Tests.ps1
+```
+
+The tests simulate SSH responses and do not connect to HVM hosts.
