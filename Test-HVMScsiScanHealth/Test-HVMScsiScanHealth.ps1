@@ -23,8 +23,15 @@
 .PARAMETER UserName
     SSH account used for all hosts.
 
+.PARAMETER PasswordAuthentication
+    Allow SSH to prompt for password or keyboard-interactive authentication.
+    The script opens one SSH connection per host.
+
 .EXAMPLE
     .\Test-HVMScsiScanHealth.ps1 -ComputerName 'hvm01.example.com' -UserName 'operator'
+
+.EXAMPLE
+    .\Test-HVMScsiScanHealth.ps1 -ComputerName 'hvm01.example.com' -UserName 'operator' -PasswordAuthentication
 #>
 
 [CmdletBinding()]
@@ -36,39 +43,129 @@ param(
 
     [Parameter(Mandatory)]
     [ValidatePattern('^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$')]
-    [string]$UserName
+    [string]$UserName,
+
+    [Parameter()]
+    [switch]$PasswordAuthentication
 )
 
 $sshOptions = @(
     "-T",
-    "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=10",
     "-o", "ServerAliveInterval=5",
     "-o", "ServerAliveCountMax=2"
 )
 
-function Invoke-HVMCommand {
-    param(
-        [string]$Target,
-        [string]$Command
+if ($PasswordAuthentication.IsPresent) {
+    $sshOptions += @(
+        "-o", "BatchMode=no",
+        "-o", "PreferredAuthentications=keyboard-interactive,password",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "StrictHostKeyChecking=yes"
     )
-
-    $output = @(
-        & ssh.exe @sshOptions $Target $Command
-    )
-
-    return [pscustomobject]@{
-        Output = $output
-        ExitCode = $LASTEXITCODE
-    }
+}
+else {
+    $sshOptions += @("-o", "BatchMode=yes")
 }
 
-function Get-StorageInfo {
+$remoteScript = @'
+LC_ALL=C
+export LC_ALL
+
+run_section() {
+    name=$1
+    shift
+    printf 'HVM_HEALTH_BEGIN:%s\n' "$name"
+    "$@"
+    rc=$?
+    printf '\nHVM_HEALTH_END:%s:%s\n' "$name" "$rc"
+}
+
+run_section scan ps -eo stat=,args=
+run_section kernel uname -r
+run_section agent systemctl is-active morpheus-morphd
+
+pci=$(lspci -nnk)
+pci_rc=$?
+printf 'HVM_HEALTH_BEGIN:pci\n%s\nHVM_HEALTH_END:pci:%s\n' "$pci" "$pci_rc"
+
+drivers=$(printf '%s\n' "$pci" | awk '
+    /^[[:xdigit:]:.]+[[:space:]]/ {
+        storage = /RAID bus controller|Serial Attached SCSI controller|SATA controller|Non-Volatile memory controller/
+    }
+    storage && /Kernel driver in use:/ {
+        sub(/^.*Kernel driver in use:[[:space:]]*/, "")
+        if (!seen[$0]++) print
+    }
+')
+drivers_rc=$?
+printf 'HVM_HEALTH_BEGIN:driver_list\n%s\nHVM_HEALTH_END:driver_list:%s\n' "$drivers" "$drivers_rc"
+
+for driver in $drivers; do
+    case "$driver" in
+        ''|-*|*[!a-zA-Z0-9_-]*) continue ;;
+    esac
+    run_section "driver:$driver" modinfo -F version "$driver"
+    if [ "$driver" = smartpqi ]; then
+        run_section journal journalctl -k -b --no-pager -q
+    fi
+done
+'@
+
+$remoteScript = $remoteScript.Replace("`r`n", "`n")
+
+function Invoke-HVMCollection {
     param(
         [string]$Target
     )
 
-    $pci = Invoke-HVMCommand -Target $Target -Command "lspci -nnk"
+    $output = @(& ssh.exe @sshOptions $Target $remoteScript)
+    if ($LASTEXITCODE -ne 0) {
+        return $null
+    }
+
+    $sections = @{}
+    $name = $null
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $output) {
+        if ($line -match '^HVM_HEALTH_BEGIN:([a-zA-Z0-9_:-]+)$') {
+            if ($null -ne $name -or $sections.ContainsKey($Matches[1])) {
+                return $null
+            }
+            $name = $Matches[1]
+            $lines.Clear()
+        }
+        elseif ($line -match '^HVM_HEALTH_END:([a-zA-Z0-9_:-]+):([0-9]+)$') {
+            if ($null -eq $name -or $name -ne $Matches[1]) {
+                return $null
+            }
+            $sections[$name] = [pscustomobject]@{
+                Output = @($lines.ToArray())
+                ExitCode = [int]$Matches[2]
+            }
+            $name = $null
+        }
+        elseif ($null -ne $name) {
+            $lines.Add($line)
+        }
+        elseif ($line.Trim()) {
+            return $null
+        }
+    }
+    if ($null -ne $name -or @('scan', 'kernel', 'agent', 'pci', 'driver_list').Where({
+        -not $sections.ContainsKey($_)
+    }).Count -gt 0) {
+        return $null
+    }
+    return $sections
+}
+
+function Get-StorageInfo {
+    param(
+        [hashtable]$Sections
+    )
+
+    $pci = $Sections['pci']
 
     $controllers = @()
     $drivers = @()
@@ -120,13 +217,13 @@ function Get-StorageInfo {
         }
 
         Drivers = $drivers
-        Available = $pci.ExitCode -eq 0
+        Available = $pci.ExitCode -eq 0 -and $Sections['driver_list'].ExitCode -eq 0
     }
 }
 
 function Get-DriverDetail {
     param(
-        [string]$Target,
+        [hashtable]$Sections,
         [string[]]$Drivers
     )
 
@@ -140,12 +237,11 @@ function Get-DriverDetail {
             continue
         }
 
-        $result = Invoke-HVMCommand `
-            -Target $Target `
-            -Command "modinfo -F version $driver"
+        $result = $Sections["driver:$driver"]
 
-        if ($result.ExitCode -ne 0) {
+        if ($null -eq $result -or $result.ExitCode -ne 0) {
             $available = $false
+            continue
         }
 
         $version = ($result.Output -join "").Trim()
@@ -156,15 +252,13 @@ function Get-DriverDetail {
     }
 
     if ($Drivers -contains "smartpqi") {
-        $logResult = Invoke-HVMCommand `
-            -Target $Target `
-            -Command "journalctl -k -b --no-pager -q"
+        $logResult = $Sections['journal']
 
-        if ($logResult.ExitCode -ne 0) {
+        if ($null -eq $logResult -or $logResult.ExitCode -ne 0) {
             $available = $false
         }
 
-        foreach ($line in $logResult.Output) {
+        foreach ($line in @($logResult.Output)) {
 
             if ($line -match 'SmartPQI Driver \(v([^)]+)\)') {
                 $version = $Matches[1]
@@ -192,12 +286,10 @@ function Get-DriverDetail {
 
 function Get-ScanHealth {
     param(
-        [string]$Target
+        [hashtable]$Sections
     )
 
-    $result = Invoke-HVMCommand `
-        -Target $Target `
-        -Command "ps -eo stat=,args="
+    $result = $Sections['scan']
 
     if ($result.ExitCode -ne 0) {
         return $null
@@ -232,7 +324,8 @@ $results = foreach ($server in $ComputerName) {
 
     Write-Host "Checking $hostName..." -ForegroundColor Cyan
 
-    $scanHealth = Get-ScanHealth -Target $target
+    $sections = Invoke-HVMCollection -Target $target
+    $scanHealth = if ($null -ne $sections) { Get-ScanHealth -Sections $sections }
 
     if ($null -eq $scanHealth) {
 
@@ -252,23 +345,18 @@ $results = foreach ($server in $ComputerName) {
         continue
     }
 
-    $kernelResult = Invoke-HVMCommand `
-        -Target $target `
-        -Command "uname -r"
-
-    $agentResult = Invoke-HVMCommand `
-        -Target $target `
-        -Command "systemctl is-active morpheus-morphd"
+    $kernelResult = $sections['kernel']
+    $agentResult = $sections['agent']
 
     $kernel = ($kernelResult.Output -join "").Trim()
     $agent = ($agentResult.Output -join "").Trim()
     if (-not $kernel) { $kernel = "N/A" }
     if (-not $agent) { $agent = "N/A" }
 
-    $storage = Get-StorageInfo -Target $target
+    $storage = Get-StorageInfo -Sections $sections
 
     $driverDetails = Get-DriverDetail `
-        -Target $target `
+        -Sections $sections `
         -Drivers $storage.Drivers
 
     $status = if ($scanHealth.Blocked -gt 0) {
